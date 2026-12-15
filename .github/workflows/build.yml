@@ -23,6 +23,12 @@ jobs:
       - name: Generate Android project
         run: python3 ./scripts/generate.py android
 
+      - name: Copy shaders and assets into APK
+        run: |
+          mkdir -p build/android_gradle/app/src/main/assets
+          cp -r shaders build/android_gradle/app/src/main/assets/
+          cp -r assets/* build/android_gradle/app/src/main/assets/
+
       - name: Build Android APK
         working-directory: build/android_gradle
         run: ./gradlew assembleDebug
