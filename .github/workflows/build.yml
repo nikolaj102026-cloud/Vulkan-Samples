@@ -20,6 +20,11 @@ jobs:
           java-version: '21'
           distribution: 'temurin'
 
+      - name: Downgrade Vulkan API to 1.1 for Galaxy A52
+        run: |
+          find framework samples -type f \( -name "*.cpp" -o -name "*.h" \) -exec sed -i 's/VK_API_VERSION_1_3/VK_API_VERSION_1_1/g' {} +
+          find framework samples -type f \( -name "*.cpp" -o -name "*.h" \) -exec sed -i 's/VK_API_VERSION_1_2/VK_API_VERSION_1_1/g' {} +
+
       - name: Generate Android project
         run: python3 ./scripts/generate.py android
 
