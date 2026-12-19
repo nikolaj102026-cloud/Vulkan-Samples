@@ -27,10 +27,9 @@ jobs:
           find framework samples -type f \( -name "*.cpp" -o -name "*.h" \) -exec sed -i 's/VK_API_VERSION_1_3/VK_API_VERSION_1_1/g' {} +
           find framework samples -type f \( -name "*.cpp" -o -name "*.h" \) -exec sed -i 's/VK_API_VERSION_1_2/VK_API_VERSION_1_1/g' {} +
 
-      - name: Compile GLSL shaders to SPIR-V (.spv)
+      - name: Compile shaders to SPIR-V (.spv)
         run: |
           GLSLANG=$(find $ANDROID_SDK_ROOT/ndk -name "glslangValidator" | head -n 1)
-          echo "Using glslangValidator: $GLSLANG"
           find shaders -type f \( -name "*.vert" -o -name "*.frag" -o -name "*.comp" -o -name "*.geom" -o -name "*.tesc" -o -name "*.tese" \) | while read shader; do
             "$GLSLANG" -V "$shader" -o "${shader}.spv" || true
           done
@@ -38,10 +37,80 @@ jobs:
       - name: Generate Android project
         run: python3 ./scripts/generate.py android
 
-      - name: Copy compiled shaders into Android assets
+      - name: Bundle shaders and assets and inject auto-extractor
         run: |
-          mkdir -p build/android_gradle/app/src/main/assets
-          cp -r shaders build/android_gradle/app/src/main/assets/
+          # 1. Находим реальную папку assets в сгенерированном Gradle-проекте
+          ASSETS_DIR=$(find build/android_gradle -type d -name "assets" | head -n 1)
+          if [ -z "$ASSETS_DIR" ]; then
+            ASSETS_DIR="build/android_gradle/app/src/main/assets"
+            mkdir -p "$ASSETS_DIR"
+          fi
+          echo "Target assets dir: $ASSETS_DIR"
+
+          # 2. Копируем шейдеры и 3D-ассеты внутрь APK
+          cp -r shaders "$ASSETS_DIR/"
+          cp -r assets/* "$ASSETS_DIR/" 2>/dev/null || true
+
+          # 3. Внедряем распаковщик ресурсов в NativeSampleActivity.java при первом запуске
+          ACTIVITY_FILE=$(find bld/android app build/android_gradle -name "NativeSampleActivity.java" 2>/dev/null | head -n 1)
+          echo "Patching Activity: $ACTIVITY_FILE"
+          
+          python3 - << 'EOF'
+          import os, glob
+
+          files = glob.glob("**/NativeSampleActivity.java", recursive=True)
+          for path in files:
+              with open(path, "r") as f:
+                  code = f.read()
+              
+              helper_methods = """
+              private void extractAssetsIfNeeded() {
+                  java.io.File outDir = getExternalFilesDir(null);
+                  if (outDir == null) return;
+                  java.io.File marker = new java.io.File(outDir, ".assets_extracted_v1");
+                  if (marker.exists()) return;
+                  copyAssetFolder(getAssets(), "shaders", new java.io.File(outDir, "shaders").getAbsolutePath());
+                  copyAssetFolder(getAssets(), "scenes", new java.io.File(outDir, "scenes").getAbsolutePath());
+                  copyAssetFolder(getAssets(), "textures", new java.io.File(outDir, "textures").getAbsolutePath());
+                  copyAssetFolder(getAssets(), "fonts", new java.io.File(outDir, "fonts").getAbsolutePath());
+                  try { marker.createNewFile(); } catch (Exception ignored) {}
+              }
+
+              private void copyAssetFolder(android.content.res.AssetManager assetManager, String fromAssetPath, String toPath) {
+                  try {
+                      String[] files = assetManager.list(fromAssetPath);
+                      if (files == null || files.length == 0) {
+                          java.io.InputStream in = assetManager.open(fromAssetPath);
+                          java.io.File outFile = new java.io.File(toPath);
+                          outFile.getParentFile().mkdirs();
+                          java.io.OutputStream out = new java.io.FileOutputStream(outFile);
+                          byte[] buffer = new byte[8192];
+                          int read;
+                          while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+                          in.close();
+                          out.flush();
+                          out.close();
+                      } else {
+                          new java.io.File(toPath).mkdirs();
+                          for (String file : files) {
+                              String subFrom = fromAssetPath.isEmpty() ? file : fromAssetPath + "/" + file;
+                              copyAssetFolder(assetManager, subFrom, toPath + "/" + file);
+                          }
+                      }
+                  } catch (Exception ignored) {}
+              }
+          """
+              if "extractAssetsIfNeeded" not in code and "super.onCreate(savedInstanceState);" in code:
+                  code = code.replace(
+                      "super.onCreate(savedInstanceState);",
+                      "super.onCreate(savedInstanceState);\n        extractAssetsIfNeeded();"
+                  )
+                  last_brace = code.rfind("}")
+                  code = code[:last_brace] + helper_methods + "\n}"
+                  with open(path, "w") as f:
+                      f.write(code)
+                  print("Successfully patched:", path)
+          EOF
 
       - name: Build Android APK
         working-directory: build/android_gradle
