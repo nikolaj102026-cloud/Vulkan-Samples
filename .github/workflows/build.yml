@@ -37,79 +37,129 @@ jobs:
       - name: Generate Android project
         run: python3 ./scripts/generate.py android
 
-      - name: Bundle shaders and assets and inject auto-extractor
+      - name: Bundle shaders and assets with async background extractor
         run: |
-          # 1. Находим реальную папку assets в сгенерированном Gradle-проекте
-          ASSETS_DIR=$(find build/android_gradle -type d -name "assets" | head -n 1)
-          if [ -z "$ASSETS_DIR" ]; then
-            ASSETS_DIR="build/android_gradle/app/src/main/assets"
-            mkdir -p "$ASSETS_DIR"
-          fi
-          echo "Target assets dir: $ASSETS_DIR"
+          # Находим папку assets внутри build/android_gradle (или задаём её в build.gradle)
+          mkdir -p build/android_gradle/app/bundled_assets
+          cp -r shaders build/android_gradle/app/bundled_assets/shaders
+          cp -r assets/* build/android_gradle/app/bundled_assets/ 2>/dev/null || true
 
-          # 2. Копируем шейдеры и 3D-ассеты внутрь APK
-          cp -r shaders "$ASSETS_DIR/"
-          cp -r assets/* "$ASSETS_DIR/" 2>/dev/null || true
+          cat << 'EOF' >> build/android_gradle/app/build.gradle
 
-          # 3. Внедряем распаковщик ресурсов в NativeSampleActivity.java при первом запуске
-          ACTIVITY_FILE=$(find bld/android app build/android_gradle -name "NativeSampleActivity.java" 2>/dev/null | head -n 1)
-          echo "Patching Activity: $ACTIVITY_FILE"
-          
+          android {
+              sourceSets {
+                  main {
+                      assets.srcDirs = ['bundled_assets']
+                  }
+              }
+              aaptOptions {
+                  noCompress "spv", "ktx", "ktx2", "gltf", "glb", "bin", "png", "jpg"
+              }
+          }
+          EOF
+
+          # Патчим Java-лаунчер для распаковки в фоновом потоке без зависания UI
           python3 - << 'EOF'
-          import os, glob
+          import glob, re
 
-          files = glob.glob("**/NativeSampleActivity.java", recursive=True)
-          for path in files:
+          java_files = glob.glob("build/android_gradle/**/*.java", recursive=True) + glob.glob("bld/android/**/*.java", recursive=True)
+          patched_any = False
+
+          for path in set(java_files):
               with open(path, "r") as f:
                   code = f.read()
-              
-              helper_methods = """
-              private void extractAssetsIfNeeded() {
-                  java.io.File outDir = getExternalFilesDir(null);
-                  if (outDir == null) return;
-                  java.io.File marker = new java.io.File(outDir, ".assets_extracted_v1");
-                  if (marker.exists()) return;
-                  copyAssetFolder(getAssets(), "shaders", new java.io.File(outDir, "shaders").getAbsolutePath());
-                  copyAssetFolder(getAssets(), "scenes", new java.io.File(outDir, "scenes").getAbsolutePath());
-                  copyAssetFolder(getAssets(), "textures", new java.io.File(outDir, "textures").getAbsolutePath());
-                  copyAssetFolder(getAssets(), "fonts", new java.io.File(outDir, "fonts").getAbsolutePath());
-                  try { marker.createNewFile(); } catch (Exception ignored) {}
+
+              if "onCreate(Bundle" not in code:
+                  continue
+
+              helper_code = """
+              private void runWithAsyncAssetExtraction(final Runnable onReady) {
+                  final java.io.File outDir = getExternalFilesDir(null);
+                  if (outDir == null) {
+                      onReady.run();
+                      return;
+                  }
+                  final java.io.File marker = new java.io.File(outDir, ".assets_ready_v2");
+                  if (marker.exists()) {
+                      onReady.run();
+                      return;
+                  }
+
+                  android.widget.TextView tv = new android.widget.TextView(this);
+                  tv.setText("Extracting Vulkan shaders & assets...\\nPlease wait 10-15 seconds.");
+                  tv.setTextColor(android.graphics.Color.WHITE);
+                  tv.setBackgroundColor(android.graphics.Color.BLACK);
+                  tv.setGravity(android.view.Gravity.CENTER);
+                  tv.setTextSize(18f);
+                  setContentView(tv);
+
+                  new Thread(new Runnable() {
+                      @Override
+                      public void run() {
+                          try {
+                              String[] topItems = getAssets().list("");
+                              if (topItems != null) {
+                                  for (String item : topItems) {
+                                      if (item.equals("images") || item.equals("webkit")) continue;
+                                      copyAssetRecursively(getAssets(), item, new java.io.File(outDir, item).getAbsolutePath());
+                                  }
+                              }
+                              marker.createNewFile();
+                          } catch (Exception e) {
+                              e.printStackTrace();
+                          }
+                          runOnUiThread(onReady);
+                      }
+                  }).start();
               }
 
-              private void copyAssetFolder(android.content.res.AssetManager assetManager, String fromAssetPath, String toPath) {
+              private void copyAssetRecursively(android.content.res.AssetManager am, String assetPath, String destPath) {
                   try {
-                      String[] files = assetManager.list(fromAssetPath);
-                      if (files == null || files.length == 0) {
-                          java.io.InputStream in = assetManager.open(fromAssetPath);
-                          java.io.File outFile = new java.io.File(toPath);
-                          outFile.getParentFile().mkdirs();
+                      String[] list = am.list(assetPath);
+                      if (list == null || list.length == 0) {
+                          java.io.File outFile = new java.io.File(destPath);
+                          if (outFile.getParentFile() != null) outFile.getParentFile().mkdirs();
+                          java.io.InputStream in = am.open(assetPath);
                           java.io.OutputStream out = new java.io.FileOutputStream(outFile);
-                          byte[] buffer = new byte[8192];
-                          int read;
-                          while ((read = in.read(buffer)) != -1) out.write(buffer, 0, read);
+                          byte[] buf = new byte[32768];
+                          int len;
+                          while ((len = in.read(buf)) > 0) out.write(buf, 0, len);
                           in.close();
                           out.flush();
                           out.close();
                       } else {
-                          new java.io.File(toPath).mkdirs();
-                          for (String file : files) {
-                              String subFrom = fromAssetPath.isEmpty() ? file : fromAssetPath + "/" + file;
-                              copyAssetFolder(assetManager, subFrom, toPath + "/" + file);
+                          new java.io.File(destPath).mkdirs();
+                          for (String child : list) {
+                              copyAssetRecursively(am, assetPath + "/" + child, destPath + "/" + child);
                           }
                       }
                   } catch (Exception ignored) {}
               }
           """
-              if "extractAssetsIfNeeded" not in code and "super.onCreate(savedInstanceState);" in code:
-                  code = code.replace(
-                      "super.onCreate(savedInstanceState);",
-                      "super.onCreate(savedInstanceState);\n        extractAssetsIfNeeded();"
-                  )
+              # Оборачиваем тело onCreate после super.onCreate(...) в runWithAsyncAssetExtraction
+              match = re.search(r'(super\.onCreate\s*\([^)]*\)\s*;)', code)
+              if match and "runWithAsyncAssetExtraction" not in code:
+                  start_idx = match.end()
+                  # Находим закрывающую скобку метода onCreate
+                  brace_count = 1
+                  i = code.find("{", code.find("onCreate")) + 1
+                  while i < len(code) and brace_count > 0:
+                      if code[i] == "{": brace_count += 1
+                      elif code[i] == "}": brace_count -= 1
+                      i += 1
+                  end_idx = i - 1
+
+                  original_body = code[start_idx:end_idx]
+                  wrapped_body = f"\n        runWithAsyncAssetExtraction(new Runnable() {{\n            @Override\n            public void run() {{\n{original_body}\n            }}\n        }});\n    "
+                  code = code[:start_idx] + wrapped_body + code[end_idx:]
                   last_brace = code.rfind("}")
-                  code = code[:last_brace] + helper_methods + "\n}"
+                  code = code[:last_brace] + helper_code + "\n}"
                   with open(path, "w") as f:
                       f.write(code)
-                  print("Successfully patched:", path)
+                  print("Patched launcher:", path)
+                  patched_any = True
+
+          assert patched_any, "No Activity with onCreate was patched!"
           EOF
 
       - name: Build Android APK
