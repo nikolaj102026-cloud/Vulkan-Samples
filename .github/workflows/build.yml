@@ -60,15 +60,16 @@ jobs:
           python3 - << 'EOF'
           import glob, re
 
-          java_files = glob.glob("**/*.java", recursive=True)
-          patched_any = False
+          # Ищем ТОЛЬКО главную Activity лаунчера
+          targets = glob.glob("app/android/**/SampleLauncherActivity.java", recursive=True)
+          if not targets:
+              targets = glob.glob("**/SampleLauncherActivity.java", recursive=True)
 
-          for path in sorted(set(java_files)):
+          assert targets, "SampleLauncherActivity.java not found!"
+
+          for path in set(targets):
               with open(path, "r") as f:
                   code = f.read()
-
-              if "onCreate" not in code or "super.onCreate" not in code:
-                  continue
 
               helper_code = """
               private void runWithAsyncAssetExtraction(final Runnable onReady) {
@@ -146,6 +147,9 @@ jobs:
                   end_idx = i - 1
 
                   original_body = code[start_idx:end_idx]
+                  # Заменяем одиночный this на SampleLauncherActivity.this внутри Runnable
+                  original_body = re.sub(r'\bthis\b', 'SampleLauncherActivity.this', original_body)
+
                   wrapped_body = f"\n        runWithAsyncAssetExtraction(new Runnable() {{\n            @Override\n            public void run() {{\n{original_body}\n            }}\n        }});\n    "
                   code = code[:start_idx] + wrapped_body + code[end_idx:]
                   last_brace = code.rfind("}")
@@ -153,9 +157,6 @@ jobs:
                   with open(path, "w") as f:
                       f.write(code)
                   print("Patched launcher:", path)
-                  patched_any = True
-
-          assert patched_any, "No Activity with onCreate was patched!"
           EOF
 
       - name: Build Android APK
