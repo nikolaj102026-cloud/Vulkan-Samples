@@ -39,7 +39,6 @@ jobs:
 
       - name: Bundle shaders and assets with async background extractor
         run: |
-          # Находим папку assets внутри build/android_gradle (или задаём её в build.gradle)
           mkdir -p build/android_gradle/app/bundled_assets
           cp -r shaders build/android_gradle/app/bundled_assets/shaders
           cp -r assets/* build/android_gradle/app/bundled_assets/ 2>/dev/null || true
@@ -58,18 +57,17 @@ jobs:
           }
           EOF
 
-          # Патчим Java-лаунчер для распаковки в фоновом потоке без зависания UI
           python3 - << 'EOF'
           import glob, re
 
-          java_files = glob.glob("build/android_gradle/**/*.java", recursive=True) + glob.glob("bld/android/**/*.java", recursive=True)
+          java_files = glob.glob("**/*.java", recursive=True)
           patched_any = False
 
-          for path in set(java_files):
+          for path in sorted(set(java_files)):
               with open(path, "r") as f:
                   code = f.read()
 
-              if "onCreate(Bundle" not in code:
+              if "onCreate" not in code or "super.onCreate" not in code:
                   continue
 
               helper_code = """
@@ -136,11 +134,9 @@ jobs:
                   } catch (Exception ignored) {}
               }
           """
-              # Оборачиваем тело onCreate после super.onCreate(...) в runWithAsyncAssetExtraction
               match = re.search(r'(super\.onCreate\s*\([^)]*\)\s*;)', code)
               if match and "runWithAsyncAssetExtraction" not in code:
                   start_idx = match.end()
-                  # Находим закрывающую скобку метода onCreate
                   brace_count = 1
                   i = code.find("{", code.find("onCreate")) + 1
                   while i < len(code) and brace_count > 0:
