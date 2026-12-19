@@ -27,28 +27,21 @@ jobs:
           find framework samples -type f \( -name "*.cpp" -o -name "*.h" \) -exec sed -i 's/VK_API_VERSION_1_3/VK_API_VERSION_1_1/g' {} +
           find framework samples -type f \( -name "*.cpp" -o -name "*.h" \) -exec sed -i 's/VK_API_VERSION_1_2/VK_API_VERSION_1_1/g' {} +
 
+      - name: Compile GLSL shaders to SPIR-V (.spv)
+        run: |
+          GLSLANG=$(find $ANDROID_SDK_ROOT/ndk -name "glslangValidator" | head -n 1)
+          echo "Using glslangValidator: $GLSLANG"
+          find shaders -type f \( -name "*.vert" -o -name "*.frag" -o -name "*.comp" -o -name "*.geom" -o -name "*.tesc" -o -name "*.tese" \) | while read shader; do
+            "$GLSLANG" -V "$shader" -o "${shader}.spv" || true
+          done
+
       - name: Generate Android project
         run: python3 ./scripts/generate.py android
 
-      - name: Configure Gradle to bundle shaders and assets properly
+      - name: Copy compiled shaders into Android assets
         run: |
-          mkdir -p build/android_gradle/app/bundled_assets
-          cp -r shaders build/android_gradle/app/bundled_assets/shaders
-          cp -r assets/* build/android_gradle/app/bundled_assets/
-          
-          cat << 'EOF' >> build/android_gradle/app/build.gradle
-
-          android {
-              sourceSets {
-                  main {
-                      assets.srcDirs = ['bundled_assets']
-                  }
-              }
-              aaptOptions {
-                  noCompress "spv", "ktx", "ktx2", "gltf", "glb", "bin", "png", "jpg"
-              }
-          }
-          EOF
+          mkdir -p build/android_gradle/app/src/main/assets
+          cp -r shaders build/android_gradle/app/src/main/assets/
 
       - name: Build Android APK
         working-directory: build/android_gradle
